@@ -1,5 +1,5 @@
 name: 'Setup Maven & GraalVM Environment'
-description: 'Sets up GraalVM JDK 25.0.2, generates Maven settings.xml, and exports MAVEN_ARGS'
+description: 'Sets up GraalVM JDK 25.0.2 and generates Maven settings.xml; for apps, pins the shared library versions through MAVEN_ARGS'
 
 inputs:
   gh_user:
@@ -8,6 +8,10 @@ inputs:
   gh_token:
     description: 'GitHub Access Token / PAT for Maven Registry'
     required: true
+  pin_versions:
+    description: 'Build against the library versions pinned in the pipeline repository''s versions.properties (apps only)'
+    required: false
+    default: 'false'
 
 runs:
   using: 'composite'
@@ -38,3 +42,39 @@ runs:
               "url": "https://maven.pkg.github.com/bootiful-media-mogul/artifacts"
             }
           ]
+
+    # apps build against the library versions pinned in the pipeline repository's versions.properties.
+    # the action reads it, then hands every pin and the ci profile, which fails on any snapshot, to ./mvnw through MAVEN_ARGS.
+    - if: inputs.pin_versions == 'true'
+      uses: actions/checkout@v7
+      with:
+        repository: bootiful-media-mogul/pipeline
+        token: ${{ inputs.gh_token }}
+        path: .mogul-pipeline
+        sparse-checkout: versions.properties
+        sparse-checkout-cone-mode: false
+
+    - if: inputs.pin_versions == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        args="-Pci"
+        {
+          echo "### Library versions"
+          echo
+          echo "From \`bootiful-media-mogul/pipeline@$(git -C .mogul-pipeline rev-parse --short HEAD)\`:"
+          echo
+        } >> "$GITHUB_STEP_SUMMARY"
+        while IFS= read -r line || [ -n "$line" ]; do
+          case "$line" in '' | '#'*) continue ;; esac
+          # a snapshot is let through here: the ci profile's enforcer rejects it, but only in an app that uses it,
+          # so an app builds as soon as its own libraries are released.
+          if ! [[ "$line" =~ ^[a-z][a-z0-9-]*\.version=[0-9A-Za-z.-]+$ ]]; then
+            echo "::error::versions.properties has a line that is not <library>.version=<version>: $line"
+            exit 1
+          fi
+          args="$args -D$line"
+          echo "- \`$line\`" >> "$GITHUB_STEP_SUMMARY"
+        done < .mogul-pipeline/versions.properties
+        rm -rf .mogul-pipeline
+        echo "MAVEN_ARGS=${MAVEN_ARGS:+$MAVEN_ARGS }$args" >> "$GITHUB_ENV"
